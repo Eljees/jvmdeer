@@ -71,6 +71,17 @@ enum Commands {
         #[arg(short, long, default_value = "deps.lock")]
         lockfile: PathBuf,
     },
+
+    /// Generate BUCK files from existing lockfile (no resolution)
+    Generate {
+        /// Path to lockfile
+        #[arg(short, long, default_value = "deps.lock")]
+        lockfile: PathBuf,
+
+        /// Output directory for generated BUCK files
+        #[arg(short, long, default_value = "third_party/jvm")]
+        output: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -99,6 +110,7 @@ async fn main() -> Result<()> {
         } => sync_command(config, output, lockfile, update).await?,
         Commands::Tree { config } => tree_command(config).await?,
         Commands::Verify { lockfile } => verify_command(&lockfile)?,
+        Commands::Generate { lockfile, output } => generate_command(&lockfile, &output)?,
     }
 
     Ok(())
@@ -254,5 +266,27 @@ fn verify_command(lockfile_path: &Path) -> Result<()> {
         );
     }
 
+    Ok(())
+}
+
+fn generate_command(lockfile_path: &Path, output_dir: &Path) -> Result<()> {
+    if !lockfile_path.exists() {
+        anyhow::bail!(
+            "Lockfile not found: {}\nRun 'jvmdeer sync' first to resolve dependencies.",
+            lockfile_path.display()
+        );
+    }
+
+    info!("Loading lockfile from {}", lockfile_path.display());
+    let lock = lockfile::Lockfile::load(lockfile_path)?;
+    let resolution = lock.into_resolution();
+
+    info!("Generating BUCK files in {}", output_dir.display());
+    buck::generate(output_dir, &resolution)?;
+
+    info!(
+        "Done! Generated BUCK files for {} artifacts",
+        resolution.artifacts.len()
+    );
     Ok(())
 }

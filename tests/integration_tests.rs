@@ -311,3 +311,95 @@ fn test_init_output_path() {
     let deps_json = temp.path().join("custom-deps.json");
     assert!(deps_json.exists(), "custom-deps.json should be created");
 }
+
+#[test]
+fn test_generate_fails_without_lockfile() {
+    let temp = TempDir::new().unwrap();
+
+    // Run generate without a lockfile - should fail
+    let output = run_jvmdeer(&["generate"], temp.path());
+    assert!(
+        !output.status.success(),
+        "generate should fail without lockfile"
+    );
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Lockfile not found") || stderr.contains("deps.lock"),
+        "Error should mention missing lockfile"
+    );
+}
+
+#[test]
+#[ignore = "requires network access and Coursier"]
+fn test_generate_from_lockfile() {
+    if !coursier_available() {
+        eprintln!("Skipping test: Coursier not available");
+        return;
+    }
+
+    let temp = TempDir::new().unwrap();
+
+    // Create deps.json
+    let deps_json = r#"{
+        "repositories": ["https://repo1.maven.org/maven2/"],
+        "dependencies": ["org.jetbrains.kotlin:kotlin-stdlib:2.1.0"]
+    }"#;
+    fs::write(temp.path().join("deps.json"), deps_json).unwrap();
+
+    // Run sync first to create lockfile
+    let sync_output = run_jvmdeer(&["sync"], temp.path());
+    assert!(sync_output.status.success(), "sync command failed");
+
+    // Delete the BUCK file
+    let buck_file = temp.path().join("third_party/jvm/BUCK");
+    assert!(buck_file.exists(), "BUCK file should exist after sync");
+    fs::remove_file(&buck_file).unwrap();
+    assert!(!buck_file.exists(), "BUCK file should be deleted");
+
+    // Run generate - should recreate BUCK from lockfile without resolution
+    let output = run_jvmdeer(&["generate"], temp.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    eprintln!("generate stderr: {stderr}");
+
+    assert!(output.status.success(), "generate command failed");
+    assert!(buck_file.exists(), "BUCK file should be recreated");
+
+    let buck_content = fs::read_to_string(&buck_file).unwrap();
+    assert!(
+        buck_content.contains("kotlin_stdlib"),
+        "BUCK should contain kotlin_stdlib"
+    );
+}
+
+#[test]
+#[ignore = "requires network access and Coursier"]
+fn test_generate_custom_output() {
+    if !coursier_available() {
+        eprintln!("Skipping test: Coursier not available");
+        return;
+    }
+
+    let temp = TempDir::new().unwrap();
+
+    // Create deps.json
+    let deps_json = r#"{
+        "repositories": ["https://repo1.maven.org/maven2/"],
+        "dependencies": ["org.jetbrains.kotlin:kotlin-stdlib:2.1.0"]
+    }"#;
+    fs::write(temp.path().join("deps.json"), deps_json).unwrap();
+
+    // Run sync first
+    let sync_output = run_jvmdeer(&["sync"], temp.path());
+    assert!(sync_output.status.success(), "sync command failed");
+
+    // Run generate with custom output directory
+    let output = run_jvmdeer(&["generate", "-o", "custom/buck/path"], temp.path());
+    assert!(output.status.success(), "generate command failed");
+
+    let buck_file = temp.path().join("custom/buck/path/BUCK");
+    assert!(
+        buck_file.exists(),
+        "BUCK file should be at custom output path"
+    );
+}
