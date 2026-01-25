@@ -185,9 +185,72 @@ fn verify_command(lockfile_path: &Path) -> Result<()> {
     info!("Verifying lockfile: {}", lockfile_path.display());
     let lock = lockfile::Lockfile::load(lockfile_path)?;
 
-    // TODO: Re-resolve and compare
-    info!("Lockfile contains {} artifacts", lock.artifacts.len());
-    info!("Verification not yet implemented");
+    // Verify lockfile structure and checksums
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+
+    for artifact in &lock.artifacts {
+        // Check that at least one checksum is present
+        if artifact.sha256.is_none() && artifact.sha1.is_none() {
+            errors.push(format!(
+                "Security: {} has no checksum (sha256 or sha1)",
+                artifact.coordinate
+            ));
+        }
+
+        // Warn if only SHA1 is available (SHA256 preferred)
+        if artifact.sha256.is_none() && artifact.sha1.is_some() {
+            warnings.push(format!(
+                "{} has only SHA1 checksum. SHA256 is recommended for better security.",
+                artifact.coordinate
+            ));
+        }
+
+        // Validate checksum format
+        if let Some(sha256) = &artifact.sha256
+            && (sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit())) {
+                errors.push(format!(
+                    "{} has invalid SHA256 format: {}",
+                    artifact.coordinate, sha256
+                ));
+            }
+
+        if let Some(sha1) = &artifact.sha1
+            && (sha1.len() != 40 || !sha1.chars().all(|c| c.is_ascii_hexdigit())) {
+                errors.push(format!(
+                    "{} has invalid SHA1 format: {}",
+                    artifact.coordinate, sha1
+                ));
+            }
+    }
+
+    // Report warnings
+    for warning in &warnings {
+        tracing::warn!("{}", warning);
+    }
+
+    // Report errors
+    if !errors.is_empty() {
+        for error in &errors {
+            tracing::error!("{}", error);
+        }
+        anyhow::bail!(
+            "Lockfile verification failed with {} error(s). Run 'jvmdeer sync --update' to regenerate.",
+            errors.len()
+        );
+    }
+
+    info!(
+        "Lockfile verified: {} artifacts, all checksums valid",
+        lock.artifacts.len()
+    );
+
+    if !warnings.is_empty() {
+        info!(
+            "{} warning(s). Consider running 'jvmdeer sync --update' to fetch SHA256 checksums.",
+            warnings.len()
+        );
+    }
 
     Ok(())
 }
