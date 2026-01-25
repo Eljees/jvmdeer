@@ -39,7 +39,7 @@ fn test_init_creates_deps_json() {
     let temp = TempDir::new().unwrap();
 
     let output = run_jvmdeer(&["init"], temp.path());
-    assert!(output.status.success(), "init command failed: {:?}", output);
+    assert!(output.status.success(), "init command failed: {output:?}");
 
     let deps_json = temp.path().join("deps.json");
     assert!(deps_json.exists(), "deps.json should be created");

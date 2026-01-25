@@ -4,10 +4,6 @@ mod coursier;
 
 pub use coursier::{CoursierResolver, maven_url};
 
-// Re-export these for potential future use (e.g., integration tests)
-#[allow(unused_imports)]
-pub use coursier::{maven_path, maven_url_with_classifier};
-
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 

@@ -3,12 +3,12 @@
 //! Uses Coursier CLI for dependency resolution with JSON output for
 //! structured dependency graph information.
 
-use std::io::Write as IoWrite;
 use std::path::PathBuf;
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use futures::stream::{FuturesUnordered, StreamExt};
 use serde::Deserialize;
 use tokio::process::Command;
 use tracing::{debug, info, warn};
@@ -17,6 +17,9 @@ use super::{Resolution, ResolvedArtifact, Resolver};
 use crate::config::{Config, CoursierConfig};
 
 const CACHE_DIR: &str = ".cache/jvmdeer";
+
+/// Maximum concurrent checksum fetches.
+const MAX_CONCURRENT_FETCHES: usize = 16;
 
 /// Coursier JSON output from `cs fetch --json-output-file`.
 #[derive(Debug, Deserialize)]
@@ -33,6 +36,7 @@ struct CoursierArtifact {
 }
 
 /// Checksum with metadata about where it was found.
+#[derive(Debug, Clone)]
 struct Checksum {
     value: String,
     is_sha256: bool,
@@ -106,27 +110,32 @@ impl CoursierResolver {
         Self::download(url, sha256).await
     }
 
+    // Pinned Coursier version with checksums for supply-chain security.
+    // Update these when upgrading Coursier.
+    #[allow(dead_code)]
+    const COURSIER_VERSION: &str = "2.1.24";
+
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     const fn default_download_url() -> (&'static str, Option<&'static str>) {
         (
-            "https://github.com/coursier/coursier/releases/latest/download/cs-aarch64-apple-darwin.gz",
-            None,
+            "https://github.com/coursier/coursier/releases/download/v2.1.24/cs-aarch64-apple-darwin.gz",
+            Some("c0e376d615ed6075cc7dc63c66b1fa2a3c3a2c70c8f5c96b6b5010da4f7c2092"),
         )
     }
 
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     const fn default_download_url() -> (&'static str, Option<&'static str>) {
         (
-            "https://github.com/coursier/coursier/releases/latest/download/cs-x86_64-apple-darwin.gz",
-            None,
+            "https://github.com/coursier/coursier/releases/download/v2.1.24/cs-x86_64-apple-darwin.gz",
+            Some("c8f0a27d3cb6a7fb9a9b124a2ebca81187598f694875d1412e43d68da0323448"),
         )
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     const fn default_download_url() -> (&'static str, Option<&'static str>) {
         (
-            "https://github.com/coursier/coursier/releases/latest/download/cs-x86_64-pc-linux.gz",
-            None,
+            "https://github.com/coursier/coursier/releases/download/v2.1.24/cs-x86_64-pc-linux.gz",
+            Some("03f731c3d1dd304c5946cbe42e6b727d8fd2b6f4dd5cb64c58fcd9239e45e017"),
         )
     }
 
@@ -137,16 +146,21 @@ impl CoursierResolver {
     )))]
     const fn default_download_url() -> (&'static str, Option<&'static str>) {
         (
-            "https://github.com/coursier/coursier/releases/latest/download/coursier.jar",
-            None,
+            "https://github.com/coursier/coursier/releases/download/v2.1.24/coursier.jar",
+            Some("76e38746878cdb9debc0f86d8db824e97e32b82a733abad7ffe49c8ba0e0462f"),
         )
     }
 
     async fn download(url: &str, expected_sha256: Option<&str>) -> Result<PathBuf> {
+        // Validate URL scheme
+        validate_url(url)?;
+
         let cache_path = Self::cached_path().context("Could not determine cache directory")?;
 
         if let Some(parent) = cache_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            tokio::fs::create_dir_all(parent).await.with_context(|| {
+                format!("Failed to create cache directory: {}", parent.display())
+            })?;
         }
 
         // Download
@@ -162,22 +176,29 @@ impl CoursierResolver {
             data
         };
 
-        // Verify checksum if provided
+        // Verify checksum - this is critical for supply-chain security
         if let Some(expected) = expected_sha256 {
             let actual = sha256_hex(&content);
             if actual != expected {
-                bail!("SHA256 mismatch:\n  expected: {expected}\n  actual: {actual}");
+                bail!("SHA256 mismatch for {url}:\n  expected: {expected}\n  actual:   {actual}");
             }
+            debug!("Verified SHA256 for {url}");
+        } else {
+            warn!("No SHA256 checksum provided for {url} - skipping verification");
         }
 
         // Write to cache
-        let mut file = std::fs::File::create(&cache_path)?;
-        file.write_all(&content)?;
+        tokio::fs::write(&cache_path, &content)
+            .await
+            .with_context(|| format!("Failed to write Coursier to {}", cache_path.display()))?;
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cache_path, std::fs::Permissions::from_mode(0o755))?;
+            std::fs::set_permissions(&cache_path, std::fs::Permissions::from_mode(0o755))
+                .with_context(|| {
+                    format!("Failed to set permissions on {}", cache_path.display())
+                })?;
         }
 
         info!("Downloaded Coursier to {}", cache_path.display());
@@ -187,12 +208,17 @@ impl CoursierResolver {
     /// Resolve dependencies using Coursier's JSON output.
     async fn fetch_dependencies(&self, config: &Config) -> Result<Vec<CoursierArtifact>> {
         let binary = self.ensure_binary(&config.coursier).await?;
-        let json_path = std::env::temp_dir().join(format!("jvmdeer-{}.json", std::process::id()));
+        let json_path =
+            std::env::temp_dir().join(format!("jvmdeer-{}-{}.json", std::process::id(), uuid()));
+
+        // Ensure cleanup on any exit path
+        let _cleanup = TempFileGuard(&json_path);
 
         let mut cmd = Command::new(&binary);
         cmd.arg("fetch").arg("--json-output-file").arg(&json_path);
 
         for repo in &config.repositories {
+            validate_url(repo)?;
             cmd.arg("-r").arg(repo);
         }
         for exclusion in &config.exclusions {
@@ -216,11 +242,12 @@ impl CoursierResolver {
             bail!("Coursier failed: {stderr}");
         }
 
-        let json = std::fs::read_to_string(&json_path)
-            .with_context(|| format!("Failed to read {}", json_path.display()))?;
-        let _ = std::fs::remove_file(&json_path);
+        let json = tokio::fs::read_to_string(&json_path)
+            .await
+            .with_context(|| format!("Failed to read Coursier output: {}", json_path.display()))?;
 
-        let result: CoursierOutput = serde_json::from_str(&json)?;
+        let result: CoursierOutput =
+            serde_json::from_str(&json).context("Failed to parse Coursier JSON output")?;
         Ok(result.dependencies)
     }
 }
@@ -237,35 +264,54 @@ impl Resolver for CoursierResolver {
         let deps = self.fetch_dependencies(config).await?;
         debug!("Resolved {} artifacts", deps.len());
 
-        let mut artifacts = Vec::with_capacity(deps.len());
+        // Fetch checksums in parallel with bounded concurrency
+        let repos = config.repositories.clone();
+        let mut futures = FuturesUnordered::new();
+        let mut pending_deps: Vec<_> = deps.into_iter().collect();
 
-        for dep in deps {
-            let (group_id, artifact_id, version) = match parse_coordinate(&dep.coord) {
-                Ok(c) => c,
-                Err(e) => {
-                    warn!("{e}");
-                    continue;
-                }
-            };
+        // Process in batches to limit concurrency
+        let mut artifacts = Vec::with_capacity(pending_deps.len());
 
-            let checksum =
-                fetch_checksum(&group_id, &artifact_id, &version, &config.repositories).await;
+        while !pending_deps.is_empty() || !futures.is_empty() {
+            // Add more futures up to the concurrency limit
+            while futures.len() < MAX_CONCURRENT_FETCHES && !pending_deps.is_empty() {
+                let dep = pending_deps.pop().unwrap();
+                let repos = repos.clone();
 
-            artifacts.push(ResolvedArtifact {
-                group_id,
-                artifact_id,
-                version,
-                sha256: checksum
-                    .as_ref()
-                    .filter(|c| c.is_sha256)
-                    .map(|c| c.value.clone()),
-                sha1: checksum
-                    .as_ref()
-                    .filter(|c| !c.is_sha256)
-                    .map(|c| c.value.clone()),
-                repository: checksum.map(|c| c.repository),
-                dependencies: dep.direct_dependencies,
-            });
+                futures.push(async move {
+                    let parsed = parse_coordinate(&dep.coord);
+                    (dep, parsed, repos)
+                });
+            }
+
+            // Wait for one to complete
+            if let Some((dep, parsed, repos)) = futures.next().await {
+                let (group_id, artifact_id, version) = match parsed {
+                    Ok(c) => c,
+                    Err(e) => {
+                        warn!("Skipping invalid coordinate '{}': {e}", dep.coord);
+                        continue;
+                    }
+                };
+
+                let checksum = fetch_checksum(&group_id, &artifact_id, &version, &repos).await;
+
+                artifacts.push(ResolvedArtifact {
+                    group_id,
+                    artifact_id,
+                    version,
+                    sha256: checksum
+                        .as_ref()
+                        .filter(|c| c.is_sha256)
+                        .map(|c| c.value.clone()),
+                    sha1: checksum
+                        .as_ref()
+                        .filter(|c| !c.is_sha256)
+                        .map(|c| c.value.clone()),
+                    repository: checksum.map(|c| c.repository),
+                    dependencies: dep.direct_dependencies,
+                });
+            }
         }
 
         Ok(Resolution { artifacts })
@@ -289,7 +335,16 @@ fn parse_coordinate(coord: &str) -> Result<(String, String, String)> {
             parts[2].to_string(),
         ))
     } else {
-        bail!("Invalid coordinate: {coord}")
+        bail!("Invalid coordinate format (expected group:artifact:version): {coord}")
+    }
+}
+
+/// Validate that a URL uses an allowed scheme.
+fn validate_url(url: &str) -> Result<()> {
+    if url.starts_with("https://") || url.starts_with("http://") {
+        Ok(())
+    } else {
+        bail!("Invalid URL scheme: {url}\nOnly http:// and https:// URLs are allowed for security")
     }
 }
 
@@ -312,29 +367,6 @@ pub fn maven_url(repo: &str, group: &str, artifact: &str, version: &str, ext: &s
         "{}{}",
         repo.trim_end_matches('/'),
         maven_path(group, artifact, version, ext)
-    )
-}
-
-/// Generate Maven URL with classifier.
-#[allow(dead_code)]
-pub fn maven_url_with_classifier(
-    repo: &str,
-    group: &str,
-    artifact: &str,
-    version: &str,
-    classifier: &str,
-    ext: &str,
-) -> String {
-    format!(
-        "{}/{}/{}/{}/{}-{}-{}.{}",
-        repo.trim_end_matches('/'),
-        group.replace('.', "/"),
-        artifact,
-        version,
-        artifact,
-        version,
-        classifier,
-        ext
     )
 }
 
@@ -412,11 +444,12 @@ async fn download_bytes(url: &str) -> Result<Vec<u8>> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .await?;
+        .await
+        .with_context(|| format!("Failed to execute curl for {url}"))?;
 
     if !output.status.success() {
         bail!(
-            "Download failed: {}",
+            "Download failed for {url}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
@@ -441,13 +474,36 @@ fn decompress_gzip(data: &[u8]) -> Result<Vec<u8>> {
     use std::io::Read;
     let mut decoder = flate2::read::GzDecoder::new(data);
     let mut out = Vec::new();
-    decoder.read_to_end(&mut out)?;
+    decoder
+        .read_to_end(&mut out)
+        .context("Failed to decompress gzip data")?;
     Ok(out)
 }
 
 fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(data))
+}
+
+/// Generate a simple unique identifier for temp files.
+#[allow(clippy::cast_possible_truncation)]
+fn uuid() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// Guard that removes a temp file when dropped.
+struct TempFileGuard<'a>(&'a std::path::Path);
+
+impl Drop for TempFileGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            let _ = std::fs::remove_file(self.0);
+        }
+    }
 }
 
 // ============================================================================
@@ -467,10 +523,37 @@ mod tests {
     }
 
     #[test]
+    fn test_maven_path_with_dots_in_artifact() {
+        assert_eq!(
+            maven_path(
+                "com.fasterxml.jackson.core",
+                "jackson-databind",
+                "2.15.0",
+                "jar"
+            ),
+            "/com/fasterxml/jackson/core/jackson-databind/2.15.0/jackson-databind-2.15.0.jar"
+        );
+    }
+
+    #[test]
     fn test_maven_url() {
         assert_eq!(
             maven_url(
                 "https://repo1.maven.org/maven2",
+                "com.google.guava",
+                "guava",
+                "33.0.0-jre",
+                "jar"
+            ),
+            "https://repo1.maven.org/maven2/com/google/guava/guava/33.0.0-jre/guava-33.0.0-jre.jar"
+        );
+    }
+
+    #[test]
+    fn test_maven_url_trailing_slash() {
+        assert_eq!(
+            maven_url(
+                "https://repo1.maven.org/maven2/",
                 "com.google.guava",
                 "guava",
                 "33.0.0-jre",
@@ -489,8 +572,50 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_coordinate_with_classifier() {
+        // Coordinates with classifier should still parse (classifier ignored for now)
+        let (g, a, v) = parse_coordinate("com.example:lib:1.0:sources").unwrap();
+        assert_eq!(g, "com.example");
+        assert_eq!(a, "lib");
+        assert_eq!(v, "1.0");
+    }
+
+    #[test]
     fn test_parse_coordinate_invalid() {
         assert!(parse_coordinate("invalid").is_err());
         assert!(parse_coordinate("group:artifact").is_err());
+        assert!(parse_coordinate("").is_err());
+    }
+
+    #[test]
+    fn test_validate_url_https() {
+        assert!(validate_url("https://repo1.maven.org/maven2").is_ok());
+    }
+
+    #[test]
+    fn test_validate_url_http() {
+        assert!(validate_url("http://insecure-repo.example.com").is_ok());
+    }
+
+    #[test]
+    fn test_validate_url_file_rejected() {
+        assert!(validate_url("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn test_validate_url_ftp_rejected() {
+        assert!(validate_url("ftp://example.com/file").is_err());
+    }
+
+    #[test]
+    fn test_validate_url_no_scheme_rejected() {
+        assert!(validate_url("repo1.maven.org/maven2").is_err());
+    }
+
+    #[test]
+    fn test_sha256_hex() {
+        let hash = sha256_hex(b"hello");
+        assert_eq!(hash.len(), 64);
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }

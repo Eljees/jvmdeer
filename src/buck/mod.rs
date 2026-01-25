@@ -61,10 +61,18 @@ enum Rule {
 
 impl Rule {
     fn to_starlark(&self) -> String {
+        // These structs have fixed, known-good shapes that always serialize successfully.
+        // Using expect() rather than unwrap() to document this invariant.
         match self {
-            Self::RemoteFile(r) => serde_starlark::to_string(r).unwrap(),
-            Self::PrebuiltJar(r) => serde_starlark::to_string(r).unwrap(),
-            Self::Alias(r) => serde_starlark::to_string(r).unwrap(),
+            Self::RemoteFile(r) => {
+                serde_starlark::to_string(r).expect("RemoteFile serialization is infallible")
+            }
+            Self::PrebuiltJar(r) => {
+                serde_starlark::to_string(r).expect("PrebuiltJar serialization is infallible")
+            }
+            Self::Alias(r) => {
+                serde_starlark::to_string(r).expect("Alias serialization is infallible")
+            }
         }
     }
 }
@@ -113,7 +121,11 @@ fn generate_buck_content(resolution: &Resolution) -> (String, usize) {
     for artifact in &resolution.artifacts {
         let Some(rules) = artifact_to_rules(artifact, &dep_lookup, &mut seen_aliases) else {
             skipped += 1;
-            let _ = writeln!(output, "# SKIPPED: {} - no checksum\n", artifact.coordinate());
+            let _ = writeln!(
+                output,
+                "# SKIPPED: {} - no checksum\n",
+                artifact.coordinate()
+            );
             continue;
         };
 

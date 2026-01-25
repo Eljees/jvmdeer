@@ -25,18 +25,17 @@ serde_starlark = "0.1"
 tokio = { version = "1.43", features = ["full", "process"] }
 
 # Error handling
-thiserror = "2.0"
 anyhow = "1.0"
 
 # Async trait support
 async-trait = "0.1"
+futures = "0.3"
 
 # Logging
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # File system
-walkdir = "2.5"
 dirs = "6.0"
 
 # Cryptography (checksums)
