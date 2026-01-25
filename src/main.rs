@@ -1,0 +1,193 @@
+//! jvmdeer - Buck2 JVM dependency management tool
+//!
+//! Like Reindeer, but for Maven/Gradle ecosystems.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use tracing::info;
+use tracing_subscriber::EnvFilter;
+
+mod buck;
+mod config;
+mod lockfile;
+mod resolver;
+
+use config::Config;
+use resolver::{CoursierResolver, Resolver};
+
+/// Buck2 JVM dependency management tool
+#[derive(Parser)]
+#[command(name = "jvmdeer")]
+#[command(author, version, about, long_about = None)]
+struct Cli {
+    /// Enable verbose logging
+    #[arg(short, long, global = true)]
+    verbose: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Initialize a new deps.json configuration
+    Init {
+        /// Output path for deps.json
+        #[arg(short, long, default_value = "deps.json")]
+        output: PathBuf,
+    },
+
+    /// Resolve dependencies and generate BUCK files
+    Sync {
+        /// Path to deps.json configuration
+        #[arg(short, long, default_value = "deps.json")]
+        config: PathBuf,
+
+        /// Output directory for generated BUCK files
+        #[arg(short, long, default_value = "third_party/jvm")]
+        output: PathBuf,
+
+        /// Path to lockfile
+        #[arg(short, long, default_value = "deps.lock")]
+        lockfile: PathBuf,
+
+        /// Update lockfile even if it exists
+        #[arg(long)]
+        update: bool,
+    },
+
+    /// Show resolved dependency tree
+    Tree {
+        /// Path to deps.json configuration
+        #[arg(short, long, default_value = "deps.json")]
+        config: PathBuf,
+    },
+
+    /// Verify lockfile matches current resolution
+    Verify {
+        /// Path to lockfile
+        #[arg(short, long, default_value = "deps.lock")]
+        lockfile: PathBuf,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    // Initialize logging
+    let filter = if cli.verbose {
+        EnvFilter::new("debug")
+    } else {
+        EnvFilter::new("info")
+    };
+
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .init();
+
+    match cli.command {
+        Commands::Init { output } => init_command(&output)?,
+        Commands::Sync {
+            config,
+            output,
+            lockfile,
+            update,
+        } => sync_command(config, output, lockfile, update).await?,
+        Commands::Tree { config } => tree_command(config).await?,
+        Commands::Verify { lockfile } => verify_command(&lockfile)?,
+    }
+
+    Ok(())
+}
+
+fn init_command(output: &Path) -> Result<()> {
+    info!("Creating default configuration at {}", output.display());
+
+    let config = Config::default();
+    let json = serde_json::to_string_pretty(&config)?;
+    std::fs::write(output, json)?;
+
+    info!(
+        "Created {}. Edit it to add your dependencies.",
+        output.display()
+    );
+    Ok(())
+}
+
+async fn sync_command(
+    config_path: PathBuf,
+    output_dir: PathBuf,
+    lockfile_path: PathBuf,
+    update: bool,
+) -> Result<()> {
+    info!("Loading configuration from {}", config_path.display());
+
+    let config = Config::load(&config_path)?;
+    let resolver = CoursierResolver::new();
+
+    // Check if we should use existing lockfile
+    let resolution = if lockfile_path.exists() && !update {
+        info!("Using existing lockfile: {}", lockfile_path.display());
+        lockfile::Lockfile::load(&lockfile_path)?.into_resolution()
+    } else {
+        info!("Resolving dependencies...");
+        let resolution = resolver.resolve(&config).await?;
+
+        // Save lockfile
+        let lock = lockfile::Lockfile::from_resolution(&resolution);
+        lock.save(&lockfile_path)?;
+        info!("Saved lockfile to {}", lockfile_path.display());
+
+        resolution
+    };
+
+    // Generate BUCK files
+    info!("Generating BUCK files in {}", output_dir.display());
+    buck::generate(&output_dir, &resolution)?;
+
+    info!(
+        "Done! Generated BUCK files for {} artifacts",
+        resolution.artifacts.len()
+    );
+    Ok(())
+}
+
+async fn tree_command(config_path: PathBuf) -> Result<()> {
+    let config = Config::load(&config_path)?;
+    let resolver = CoursierResolver::new();
+
+    info!("Resolving dependencies...");
+    let resolution = resolver.resolve(&config).await?;
+
+    println!("\nDependency Tree:");
+    println!("================\n");
+
+    for artifact in &resolution.artifacts {
+        println!(
+            "  {}:{}:{}",
+            artifact.group_id, artifact.artifact_id, artifact.version
+        );
+    }
+
+    println!("\nTotal: {} artifacts", resolution.artifacts.len());
+    Ok(())
+}
+
+fn verify_command(lockfile_path: &Path) -> Result<()> {
+    if !lockfile_path.exists() {
+        anyhow::bail!("Lockfile not found: {}", lockfile_path.display());
+    }
+
+    info!("Verifying lockfile: {}", lockfile_path.display());
+    let lock = lockfile::Lockfile::load(lockfile_path)?;
+
+    // TODO: Re-resolve and compare
+    info!("Lockfile contains {} artifacts", lock.artifacts.len());
+    info!("Verification not yet implemented");
+
+    Ok(())
+}
