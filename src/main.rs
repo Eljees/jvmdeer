@@ -127,7 +127,7 @@ async fn sync_command(
     info!("Loading configuration from {}", config_path.display());
 
     let config = Config::load(&config_path)?;
-    let resolver = CoursierResolver::new();
+    let resolver = CoursierResolver::with_config(&config.coursier);
 
     // Check if we should use existing lockfile
     let resolution = if lockfile_path.exists() && !update {
@@ -158,7 +158,7 @@ async fn sync_command(
 
 async fn tree_command(config_path: PathBuf) -> Result<()> {
     let config = Config::load(&config_path)?;
-    let resolver = CoursierResolver::new();
+    let resolver = CoursierResolver::with_config(&config.coursier);
 
     info!("Resolving dependencies...");
     let resolution = resolver.resolve(&config).await?;

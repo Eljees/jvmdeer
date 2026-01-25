@@ -1,12 +1,18 @@
 //! BUCK file generation for Buck2.
+//!
+//! Generates `prebuilt_jar` and `remote_file` rules from resolved artifacts.
 
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use tracing::debug;
 
-use crate::resolver::Resolution;
+use crate::resolver::{Resolution, ResolvedArtifact, maven_url};
+
+/// Default Maven repository for URL generation.
+const DEFAULT_REPO: &str = "https://repo1.maven.org/maven2";
 
 /// Generate BUCK files from a resolution.
 pub fn generate(output_dir: &Path, resolution: &Resolution) -> Result<()> {
@@ -38,52 +44,141 @@ fn generate_buck_content(resolution: &Resolution) -> String {
     output.push_str("#\n");
     output.push_str("# DO NOT EDIT - run 'jvmdeer sync' to regenerate\n\n");
 
+    // Build a dependency lookup map for generating deps in prebuilt_jar
+    let dep_lookup: HashMap<String, String> = resolution
+        .artifacts
+        .iter()
+        .map(|a| (a.coordinate(), a.target_name()))
+        .collect();
+
     // Generate targets for each artifact
     for artifact in &resolution.artifacts {
-        let target_name = artifact.target_name();
-        let coord = artifact.coordinate();
-        let filename = artifact.filename();
-        let sha1 = artifact.sha1.as_deref().unwrap_or("TODO");
-        let group = &artifact.group_id;
-        let artifact_id = &artifact.artifact_id;
-        let version = &artifact.version;
+        generate_artifact_rules(&mut output, artifact, &dep_lookup);
+    }
 
-        // Comment with coordinate
-        let _ = writeln!(output, "# {coord}");
+    output
+}
 
-        // remote_file rule
-        let _ = write!(
-            output,
-            r#"remote_file(
+/// Generate Buck rules for a single artifact.
+fn generate_artifact_rules(
+    output: &mut String,
+    artifact: &ResolvedArtifact,
+    _dep_lookup: &HashMap<String, String>,
+) {
+    let target_name = artifact.target_name();
+    let coord = artifact.coordinate();
+    let filename = artifact.filename();
+
+    // Prefer SHA256 over SHA1, use "TODO" as placeholder if neither available
+    #[allow(clippy::option_if_let_else)]
+    let (checksum_field, checksum_value) = if let Some(sha256) = &artifact.sha256 {
+        ("sha256", sha256.as_str())
+    } else if let Some(sha1) = &artifact.sha1 {
+        ("sha1", sha1.as_str())
+    } else {
+        ("sha1", "TODO")
+    };
+
+    // Generate URL - prefer explicit Maven URL if repository is known
+    #[allow(clippy::option_if_let_else)]
+    let url = if let Some(repo) = &artifact.repository {
+        maven_url(
+            repo,
+            &artifact.group_id,
+            &artifact.artifact_id,
+            &artifact.version,
+            "jar",
+        )
+    } else {
+        // Use Buck2's mvn: URL scheme as fallback
+        format!(
+            "mvn:{}:{}:jar:{}",
+            artifact.group_id, artifact.artifact_id, artifact.version
+        )
+    };
+
+    // Comment with coordinate
+    let _ = writeln!(output, "# {coord}");
+
+    // remote_file rule
+    let _ = write!(
+        output,
+        r#"remote_file(
     name = "{target_name}_jar",
     out = "{filename}",
-    sha1 = "{sha1}",
-    url = "mvn:{group}:{artifact_id}:jar:{version}",
+    {checksum_field} = "{checksum_value}",
+    url = "{url}",
 )
 
 "#
-        );
+    );
 
-        // prebuilt_jar rule
-        let _ = write!(
-            output,
-            r#"prebuilt_jar(
+    // prebuilt_jar rule
+    // TODO: Add deps once we track dependency graph
+    let _ = write!(
+        output,
+        r#"prebuilt_jar(
     name = "{target_name}",
     binary_jar = ":{target_name}_jar",
     visibility = ["PUBLIC"],
 )
 
 "#
-        );
-    }
+    );
+}
 
-    output
+/// Generate a `remote_file` rule for a classifier (sources, javadoc).
+#[allow(dead_code)]
+fn generate_classifier_rule(
+    output: &mut String,
+    artifact: &ResolvedArtifact,
+    classifier: &str,
+    checksum: Option<&str>,
+) {
+    let target_name = artifact.target_name();
+    let filename = format!(
+        "{}-{}-{}.jar",
+        artifact.artifact_id, artifact.version, classifier
+    );
+
+    let repo = artifact
+        .repository
+        .as_deref()
+        .unwrap_or(DEFAULT_REPO);
+
+    let url = format!(
+        "{}/{}/{}/{}/{}-{}-{}.jar",
+        repo.trim_end_matches('/'),
+        artifact.group_id.replace('.', "/"),
+        artifact.artifact_id,
+        artifact.version,
+        artifact.artifact_id,
+        artifact.version,
+        classifier
+    );
+
+    #[allow(clippy::option_if_let_else)]
+    let checksum_line = if let Some(sha) = checksum {
+        format!("sha256 = \"{sha}\",\n    ")
+    } else {
+        String::new()
+    };
+
+    let _ = write!(
+        output,
+        r#"remote_file(
+    name = "{target_name}_{classifier}_jar",
+    out = "{filename}",
+    {checksum_line}url = "{url}",
+)
+
+"#
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resolver::ResolvedArtifact;
 
     #[test]
     fn test_generate_buck_content() {
@@ -103,5 +198,48 @@ mod tests {
         assert!(content.contains("kotlin_stdlib"));
         assert!(content.contains("abc123"));
         assert!(content.contains("org.jetbrains.kotlin"));
+        assert!(content.contains("mvn:org.jetbrains.kotlin:kotlin-stdlib:jar:2.3.0"));
+    }
+
+    #[test]
+    fn test_generate_buck_content_with_sha256() {
+        let resolution = Resolution {
+            artifacts: vec![ResolvedArtifact {
+                group_id: "org.jetbrains.kotlin".to_string(),
+                artifact_id: "kotlin-stdlib".to_string(),
+                version: "2.3.0".to_string(),
+                sha256: Some("deadbeef".repeat(8)),
+                sha1: Some("abc123".to_string()),
+                repository: Some("https://repo1.maven.org/maven2/".to_string()),
+            }],
+        };
+
+        let content = generate_buck_content(&resolution);
+
+        // Should use SHA256 when available
+        assert!(content.contains("sha256 = \"deadbeef"));
+        // Should not contain sha1 when sha256 is present
+        assert!(!content.contains("sha1 = "));
+        // Should use explicit Maven URL
+        assert!(content.contains("https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/2.3.0/kotlin-stdlib-2.3.0.jar"));
+    }
+
+    #[test]
+    fn test_generate_buck_content_with_repository() {
+        let resolution = Resolution {
+            artifacts: vec![ResolvedArtifact {
+                group_id: "com.google.guava".to_string(),
+                artifact_id: "guava".to_string(),
+                version: "33.0.0-jre".to_string(),
+                sha256: Some("abc123".to_string()),
+                sha1: None,
+                repository: Some("https://maven.google.com/".to_string()),
+            }],
+        };
+
+        let content = generate_buck_content(&resolution);
+
+        assert!(content.contains("guava"));
+        assert!(content.contains("https://maven.google.com/com/google/guava/guava/33.0.0-jre/guava-33.0.0-jre.jar"));
     }
 }

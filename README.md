@@ -17,7 +17,13 @@ Buck2 JVM dependency management tool - like [Reindeer](https://github.com/facebo
 
 ## Prerequisites
 
-jvmdeer requires [Coursier](https://get-coursier.io/) CLI (`cs` or `coursier`) in your PATH.
+jvmdeer uses [Coursier](https://get-coursier.io/) for dependency resolution. It will:
+
+1. Look for `cs` or `coursier` in your PATH
+2. Check the jvmdeer cache (`~/.cache/jvmdeer/cs`)
+3. Auto-download from official releases if not found
+
+### Manual Installation (optional)
 
 ```bash
 # macOS (Apple Silicon)
@@ -30,6 +36,29 @@ curl -fL https://github.com/coursier/coursier/releases/latest/download/cs-x86_64
 curl -fL https://github.com/coursier/coursier/releases/latest/download/cs-x86_64-pc-linux.gz | gzip -d > cs
 
 chmod +x cs && ./cs setup
+```
+
+### Custom Coursier Binary
+
+You can use a custom Coursier binary (e.g., a fork) via config or environment variables:
+
+```bash
+# Environment variables (take precedence)
+export COURSIER_PATH=/path/to/custom/cs
+export COURSIER_URL=https://example.com/cs.gz
+export COURSIER_SHA256=abc123...
+```
+
+Or in `deps.json`:
+
+```json
+{
+  "coursier": {
+    "binary": "/path/to/custom/cs",
+    "url": "https://github.com/albertocavalcante/fork-coursier/releases/download/v2.1.25-M23-alberto.1/cs-aarch64-apple-darwin.gz",
+    "sha256": "..."
+  }
+}
 ```
 
 ## Installation
@@ -104,6 +133,9 @@ jvmdeer --help                  # Show help
 | `fetch_sources` | `bool` | `false` | Download source JARs |
 | `fetch_javadoc` | `bool` | `false` | Download javadoc JARs |
 | `resolver` | `string` | `"coursier"` | Backend: `"coursier"` or `"antler"` |
+| `coursier.binary` | `string?` | - | Path to custom Coursier binary |
+| `coursier.url` | `string?` | - | Download URL for Coursier |
+| `coursier.sha256` | `string?` | - | SHA256 checksum for verification |
 
 ## Generated BUCK file
 
