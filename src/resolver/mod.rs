@@ -2,7 +2,7 @@
 
 mod coursier;
 
-pub use coursier::{maven_url, CoursierResolver};
+pub use coursier::{CoursierResolver, maven_url};
 
 // Re-export these for potential future use (e.g., integration tests)
 #[allow(unused_imports)]
@@ -36,6 +36,10 @@ pub struct ResolvedArtifact {
     /// Repository URL where artifact was found.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
+
+    /// Direct dependency coordinates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<String>,
 }
 
 impl ResolvedArtifact {
@@ -49,8 +53,17 @@ impl ResolvedArtifact {
         format!("{}-{}.jar", self.artifact_id, self.version)
     }
 
-    /// Convert artifact ID to a valid Buck target name.
+    /// Convert to a valid Buck target name (includes version for uniqueness).
     pub fn target_name(&self) -> String {
+        format!(
+            "{}_{}",
+            self.artifact_id.replace(['-', '.'], "_"),
+            self.version.replace(['-', '.'], "_")
+        )
+    }
+
+    /// Get clean alias name (without version).
+    pub fn alias_name(&self) -> String {
         self.artifact_id.replace(['-', '.'], "_")
     }
 }

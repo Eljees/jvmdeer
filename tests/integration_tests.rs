@@ -153,7 +153,10 @@ fn test_sync_with_exclusions() {
 
     // The excluded artifact should not be in the BUCK file
     // Note: the exclusion might not apply to the direct dep itself
-    assert!(buck_content.contains("groovy"), "Direct dep should be present");
+    assert!(
+        buck_content.contains("groovy"),
+        "Direct dep should be present"
+    );
 }
 
 #[test]
@@ -242,7 +245,10 @@ fn test_sync_update_flag() {
     assert!(output2.status.success(), "second sync failed");
 
     let mtime2 = fs::metadata(&lockfile).unwrap().modified().unwrap();
-    assert!(mtime2 > mtime1, "Lockfile should be updated with --update flag");
+    assert!(
+        mtime2 > mtime1,
+        "Lockfile should be updated with --update flag"
+    );
 }
 
 #[test]

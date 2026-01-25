@@ -88,14 +88,14 @@ impl Lockfile {
             .artifacts
             .iter()
             .map(|a| LockedArtifact {
-                coordinate: format!("{}:{}:{}", a.group_id, a.artifact_id, a.version),
+                coordinate: a.coordinate(),
                 group_id: a.group_id.clone(),
                 artifact_id: a.artifact_id.clone(),
                 version: a.version.clone(),
                 sha256: a.sha256.clone(),
                 sha1: a.sha1.clone(),
                 repository: a.repository.clone(),
-                dependencies: vec![], // TODO: Track dep graph
+                dependencies: a.dependencies.clone(),
             })
             .collect();
 
@@ -117,6 +117,7 @@ impl Lockfile {
                 sha256: a.sha256,
                 sha1: a.sha1,
                 repository: a.repository,
+                dependencies: a.dependencies,
             })
             .collect();
 

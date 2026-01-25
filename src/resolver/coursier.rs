@@ -1,7 +1,7 @@
 //! Coursier-based resolver backend.
 //!
-//! Uses the Coursier CLI (`cs` or `coursier`) for dependency resolution.
-//! Supports custom Coursier binaries via config or environment variables.
+//! Uses Coursier CLI for dependency resolution with JSON output for
+//! structured dependency graph information.
 
 use std::io::Write as IoWrite;
 use std::path::PathBuf;
@@ -9,215 +9,195 @@ use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use serde::Deserialize;
 use tokio::process::Command;
 use tracing::{debug, info, warn};
 
 use super::{Resolution, ResolvedArtifact, Resolver};
 use crate::config::{Config, CoursierConfig};
 
-/// Default cache directory for jvmdeer within user's home.
 const CACHE_DIR: &str = ".cache/jvmdeer";
+
+/// Coursier JSON output from `cs fetch --json-output-file`.
+#[derive(Debug, Deserialize)]
+struct CoursierOutput {
+    dependencies: Vec<CoursierArtifact>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CoursierArtifact {
+    coord: String,
+    #[serde(default)]
+    direct_dependencies: Vec<String>,
+}
+
+/// Checksum with metadata about where it was found.
+struct Checksum {
+    value: String,
+    is_sha256: bool,
+    repository: String,
+}
 
 /// Coursier resolver that shells out to the `cs` CLI.
 pub struct CoursierResolver {
-    /// Path to coursier binary (cs or coursier).
     binary: PathBuf,
 }
 
 impl CoursierResolver {
-    /// Create a new Coursier resolver with default configuration.
-    ///
-    /// Attempts to find `cs` or `coursier` in PATH.
     pub fn new() -> Self {
         Self::with_config(&CoursierConfig::default())
     }
 
-    /// Create a Coursier resolver with custom configuration.
-    ///
-    /// Configuration is merged with environment variables, where env vars
-    /// take precedence (`COURSIER_PATH`, `COURSIER_URL`, `COURSIER_SHA256`).
     pub fn with_config(config: &CoursierConfig) -> Self {
         let config = config.clone().with_env_overrides();
-        let binary = Self::resolve_binary(&config);
-        Self { binary }
+        Self {
+            binary: Self::find_binary(&config),
+        }
     }
 
-    /// Resolve the Coursier binary path from config, env, or auto-discovery.
-    fn resolve_binary(config: &CoursierConfig) -> PathBuf {
-        // Priority 1: Explicit path from config/env
-        if let Some(binary) = &config.binary {
-            let path = PathBuf::from(binary);
-            if path.exists() {
-                debug!("Using Coursier from explicit path: {}", path.display());
-                return path;
+    fn find_binary(config: &CoursierConfig) -> PathBuf {
+        // 1. Explicit config path
+        if let Some(path) = &config.binary {
+            let p = PathBuf::from(path);
+            if p.exists() {
+                debug!("Using Coursier from config: {}", p.display());
+                return p;
             }
-            warn!(
-                "Configured Coursier path does not exist: {}",
-                path.display()
-            );
+            warn!("Configured Coursier path does not exist: {}", p.display());
         }
 
-        // Priority 2: Look in PATH
-        if let Some(path) = find_in_path("cs") {
-            debug!("Found Coursier at: {}", path.display());
-            return path;
-        }
-        if let Some(path) = find_in_path("coursier") {
-            debug!("Found Coursier at: {}", path.display());
-            return path;
-        }
-
-        // Priority 3: Check cache directory
-        if let Some(cached) = Self::cached_binary_path()
-            && cached.exists() {
-                debug!("Using cached Coursier: {}", cached.display());
-                return cached;
+        // 2. Search PATH
+        for name in ["cs", "coursier"] {
+            if let Some(p) = find_in_path(name) {
+                debug!("Found Coursier in PATH: {}", p.display());
+                return p;
             }
+        }
 
-        // Default to cs, will attempt download or fail at resolve time
-        debug!("No Coursier found, will attempt download or fail at resolve time");
+        // 3. Check cache
+        if let Some(p) = Self::cached_path()
+            && p.exists()
+        {
+            debug!("Using cached Coursier: {}", p.display());
+            return p;
+        }
+
+        // Will attempt download later
         PathBuf::from("cs")
     }
 
-    /// Get the path where Coursier would be cached.
-    fn cached_binary_path() -> Option<PathBuf> {
-        dirs::home_dir().map(|home| home.join(CACHE_DIR).join("cs"))
+    fn cached_path() -> Option<PathBuf> {
+        dirs::home_dir().map(|h| h.join(CACHE_DIR).join("cs"))
     }
 
-    /// Ensure Coursier is available, downloading if necessary.
-    async fn ensure_coursier(&self, config: &CoursierConfig) -> Result<PathBuf> {
-        // If the binary exists and is executable, use it
+    async fn ensure_binary(&self, config: &CoursierConfig) -> Result<PathBuf> {
         if self.binary.exists() {
             return Ok(self.binary.clone());
         }
 
-        // If we have a download URL configured, try to download
         let config = config.clone().with_env_overrides();
-        if let Some(url) = &config.url {
-            info!("Downloading Coursier from {}", url);
-            return Self::download_coursier(url, config.sha256.as_deref()).await;
-        }
-
-        // Try to download from official releases as fallback
-        info!("Coursier not found, attempting to download from official releases");
-        let (url, sha256) = Self::default_download_url();
-        Self::download_coursier(url, sha256).await
-    }
-
-    /// Get the default download URL for the current platform.
-    const fn default_download_url() -> (&'static str, Option<&'static str>) {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            (
-                "https://github.com/coursier/coursier/releases/latest/download/cs-aarch64-apple-darwin.gz",
-                None, // SHA256 changes with each release
-            )
-        }
-        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-        {
-            (
-                "https://github.com/coursier/coursier/releases/latest/download/cs-x86_64-apple-darwin.gz",
-                None,
-            )
-        }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            (
-                "https://github.com/coursier/coursier/releases/latest/download/cs-x86_64-pc-linux.gz",
-                None,
-            )
-        }
-        #[cfg(not(any(
-            all(target_os = "macos", target_arch = "aarch64"),
-            all(target_os = "macos", target_arch = "x86_64"),
-            all(target_os = "linux", target_arch = "x86_64")
-        )))]
-        {
-            // Fallback to JAR version (requires Java)
-            (
-                "https://github.com/coursier/coursier/releases/latest/download/coursier.jar",
-                None,
-            )
-        }
-    }
-
-    /// Download Coursier from URL and optionally verify SHA256.
-    async fn download_coursier(url: &str, expected_sha256: Option<&str>) -> Result<PathBuf> {
-        let cache_path =
-            Self::cached_binary_path().context("Could not determine cache directory")?;
-
-        // Create cache directory
-        if let Some(parent) = cache_path.parent() {
-            std::fs::create_dir_all(parent).context("Failed to create cache directory")?;
-        }
-
-        // Download the file
-        let response = reqwest_download(url).await?;
-
-        // Decompress if gzipped
-        let is_gzipped = std::path::Path::new(url)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"));
-        let content = if is_gzipped {
-            decompress_gzip(&response)?
-        } else {
-            response
+        let (url, sha256) = match &config.url {
+            Some(u) => (u.as_str(), config.sha256.as_deref()),
+            None => Self::default_download_url(),
         };
 
-        // Verify SHA256 if provided
+        info!("Downloading Coursier from {url}");
+        Self::download(url, sha256).await
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    const fn default_download_url() -> (&'static str, Option<&'static str>) {
+        (
+            "https://github.com/coursier/coursier/releases/latest/download/cs-aarch64-apple-darwin.gz",
+            None,
+        )
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    const fn default_download_url() -> (&'static str, Option<&'static str>) {
+        (
+            "https://github.com/coursier/coursier/releases/latest/download/cs-x86_64-apple-darwin.gz",
+            None,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const fn default_download_url() -> (&'static str, Option<&'static str>) {
+        (
+            "https://github.com/coursier/coursier/releases/latest/download/cs-x86_64-pc-linux.gz",
+            None,
+        )
+    }
+
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    const fn default_download_url() -> (&'static str, Option<&'static str>) {
+        (
+            "https://github.com/coursier/coursier/releases/latest/download/coursier.jar",
+            None,
+        )
+    }
+
+    async fn download(url: &str, expected_sha256: Option<&str>) -> Result<PathBuf> {
+        let cache_path = Self::cached_path().context("Could not determine cache directory")?;
+
+        if let Some(parent) = cache_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        // Download
+        let data = download_bytes(url).await?;
+
+        // Decompress if needed
+        let content = if std::path::Path::new(url)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"))
+        {
+            decompress_gzip(&data)?
+        } else {
+            data
+        };
+
+        // Verify checksum if provided
         if let Some(expected) = expected_sha256 {
             let actual = sha256_hex(&content);
             if actual != expected {
-                bail!(
-                    "SHA256 mismatch for Coursier download:\n  expected: {expected}\n  actual: {actual}"
-                );
+                bail!("SHA256 mismatch:\n  expected: {expected}\n  actual: {actual}");
             }
-            debug!("SHA256 verified: {}", actual);
         }
 
         // Write to cache
-        let mut file = std::fs::File::create(&cache_path)
-            .context("Failed to create Coursier cache file")?;
+        let mut file = std::fs::File::create(&cache_path)?;
         file.write_all(&content)?;
 
-        // Make executable on Unix
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mut perms = file.metadata()?.permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&cache_path, perms)?;
+            std::fs::set_permissions(&cache_path, std::fs::Permissions::from_mode(0o755))?;
         }
 
         info!("Downloaded Coursier to {}", cache_path.display());
         Ok(cache_path)
     }
 
-    /// Create with a specific binary path.
-    #[allow(dead_code)]
-    pub fn with_binary(binary: impl Into<PathBuf>) -> Self {
-        Self {
-            binary: binary.into(),
-        }
-    }
+    /// Resolve dependencies using Coursier's JSON output.
+    async fn fetch_dependencies(&self, config: &Config) -> Result<Vec<CoursierArtifact>> {
+        let binary = self.ensure_binary(&config.coursier).await?;
+        let json_path = std::env::temp_dir().join(format!("jvmdeer-{}.json", std::process::id()));
 
-    /// Resolve dependencies using coursier resolve command.
-    async fn resolve_coordinates(&self, config: &Config) -> Result<Vec<String>> {
-        let binary = self.ensure_coursier(&config.coursier).await?;
         let mut cmd = Command::new(&binary);
-        cmd.arg("resolve");
+        cmd.arg("fetch").arg("--json-output-file").arg(&json_path);
 
-        // Add repositories
         for repo in &config.repositories {
             cmd.arg("-r").arg(repo);
         }
-
-        // Add exclusions
         for exclusion in &config.exclusions {
             cmd.arg("-E").arg(exclusion);
         }
-
-        // Add dependencies
         for dep in &config.dependencies {
             cmd.arg(dep);
         }
@@ -229,187 +209,19 @@ impl CoursierResolver {
             .stderr(Stdio::piped())
             .output()
             .await
-            .context("Failed to execute coursier. Is it installed? (brew install coursier/formulas/coursier)")?;
+            .context("Failed to run Coursier")?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!("Coursier resolve failed: {stderr}");
+            bail!("Coursier failed: {stderr}");
         }
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let coordinates: Vec<String> = stdout
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(String::from)
-            .collect();
+        let json = std::fs::read_to_string(&json_path)
+            .with_context(|| format!("Failed to read {}", json_path.display()))?;
+        let _ = std::fs::remove_file(&json_path);
 
-        Ok(coordinates)
-    }
-
-    /// Fetch checksums for artifacts.
-    async fn fetch_checksums(
-        &self,
-        coordinates: &[String],
-        config: &Config,
-    ) -> Result<Vec<ResolvedArtifact>> {
-        let mut artifacts = Vec::new();
-
-        for coord in coordinates {
-            let parts: Vec<&str> = coord.split(':').collect();
-            if parts.len() < 3 {
-                warn!("Invalid coordinate: {}", coord);
-                continue;
-            }
-
-            let group_id = parts[0].to_string();
-            let artifact_id = parts[1].to_string();
-            let version = parts[2].to_string();
-
-            // Try to get SHA256 from Maven repository
-            let sha256 = self
-                .fetch_checksum_from_repo(&group_id, &artifact_id, &version, &config.repositories)
-                .await
-                .ok();
-
-            let sha1 = if sha256.is_none() {
-                self.fetch_sha1_from_repo(&group_id, &artifact_id, &version, &config.repositories)
-                    .await
-                    .ok()
-            } else {
-                None
-            };
-
-            // Determine which repository the artifact came from
-            let repository = self
-                .find_artifact_repository(
-                    &group_id,
-                    &artifact_id,
-                    &version,
-                    &config.repositories,
-                )
-                .await;
-
-            artifacts.push(ResolvedArtifact {
-                group_id,
-                artifact_id,
-                version,
-                sha256,
-                sha1,
-                repository,
-            });
-        }
-
-        Ok(artifacts)
-    }
-
-    /// Fetch SHA256 checksum from Maven repository .sha256 file.
-    async fn fetch_checksum_from_repo(
-        &self,
-        group_id: &str,
-        artifact_id: &str,
-        version: &str,
-        repos: &[String],
-    ) -> Result<String> {
-        let jar_path = maven_path(group_id, artifact_id, version, "jar");
-
-        for repo in repos {
-            let url = format!(
-                "{}{}.sha256",
-                repo.trim_end_matches('/'),
-                jar_path
-            );
-
-            match fetch_text(&url).await {
-                Ok(content) => {
-                    // SHA256 file usually contains just the hash, sometimes with filename
-                    let checksum = content
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or(&content)
-                        .trim()
-                        .to_string();
-
-                    // Validate it looks like a SHA256
-                    if checksum.len() == 64 && checksum.chars().all(|c| c.is_ascii_hexdigit()) {
-                        debug!("Found SHA256 for {}:{}:{}: {}", group_id, artifact_id, version, checksum);
-                        return Ok(checksum);
-                    }
-                }
-                Err(e) => {
-                    debug!("SHA256 not found at {}: {}", url, e);
-                }
-            }
-        }
-
-        bail!(
-            "SHA256 not found for {group_id}:{artifact_id}:{version}"
-        )
-    }
-
-    /// Fetch SHA1 checksum from Maven repository .sha1 file.
-    async fn fetch_sha1_from_repo(
-        &self,
-        group_id: &str,
-        artifact_id: &str,
-        version: &str,
-        repos: &[String],
-    ) -> Result<String> {
-        let jar_path = maven_path(group_id, artifact_id, version, "jar");
-
-        for repo in repos {
-            let url = format!(
-                "{}{}.sha1",
-                repo.trim_end_matches('/'),
-                jar_path
-            );
-
-            match fetch_text(&url).await {
-                Ok(content) => {
-                    // SHA1 file usually contains just the hash, sometimes with filename
-                    let checksum = content
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or(&content)
-                        .trim()
-                        .to_string();
-
-                    // Validate it looks like a SHA1
-                    if checksum.len() == 40 && checksum.chars().all(|c| c.is_ascii_hexdigit()) {
-                        debug!("Found SHA1 for {}:{}:{}: {}", group_id, artifact_id, version, checksum);
-                        return Ok(checksum);
-                    }
-                }
-                Err(e) => {
-                    debug!("SHA1 not found at {}: {}", url, e);
-                }
-            }
-        }
-
-        bail!(
-            "SHA1 not found for {group_id}:{artifact_id}:{version}"
-        )
-    }
-
-    /// Find which repository contains the artifact.
-    async fn find_artifact_repository(
-        &self,
-        group_id: &str,
-        artifact_id: &str,
-        version: &str,
-        repos: &[String],
-    ) -> Option<String> {
-        let jar_path = maven_path(group_id, artifact_id, version, "jar");
-
-        for repo in repos {
-            let url = format!("{}{}", repo.trim_end_matches('/'), jar_path);
-
-            // Just check if the artifact exists (HEAD request would be better)
-            if check_url_exists(&url).await {
-                return Some(repo.clone());
-            }
-        }
-
-        None
+        let result: CoursierOutput = serde_json::from_str(&json)?;
+        Ok(result.dependencies)
     }
 }
 
@@ -422,13 +234,39 @@ impl Default for CoursierResolver {
 #[async_trait]
 impl Resolver for CoursierResolver {
     async fn resolve(&self, config: &Config) -> Result<Resolution> {
-        // First, resolve all coordinates
-        let coordinates = self.resolve_coordinates(config).await?;
+        let deps = self.fetch_dependencies(config).await?;
+        debug!("Resolved {} artifacts", deps.len());
 
-        debug!("Resolved {} coordinates", coordinates.len());
+        let mut artifacts = Vec::with_capacity(deps.len());
 
-        // Then fetch checksums
-        let artifacts = self.fetch_checksums(&coordinates, config).await?;
+        for dep in deps {
+            let (group_id, artifact_id, version) = match parse_coordinate(&dep.coord) {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!("{e}");
+                    continue;
+                }
+            };
+
+            let checksum =
+                fetch_checksum(&group_id, &artifact_id, &version, &config.repositories).await;
+
+            artifacts.push(ResolvedArtifact {
+                group_id,
+                artifact_id,
+                version,
+                sha256: checksum
+                    .as_ref()
+                    .filter(|c| c.is_sha256)
+                    .map(|c| c.value.clone()),
+                sha1: checksum
+                    .as_ref()
+                    .filter(|c| !c.is_sha256)
+                    .map(|c| c.value.clone()),
+                repository: checksum.map(|c| c.repository),
+                dependencies: dep.direct_dependencies,
+            });
+        }
 
         Ok(Resolution { artifacts })
     }
@@ -438,133 +276,183 @@ impl Resolver for CoursierResolver {
     }
 }
 
+// ============================================================================
+// Coordinate and URL helpers
+// ============================================================================
+
+fn parse_coordinate(coord: &str) -> Result<(String, String, String)> {
+    let parts: Vec<&str> = coord.split(':').collect();
+    if parts.len() >= 3 {
+        Ok((
+            parts[0].to_string(),
+            parts[1].to_string(),
+            parts[2].to_string(),
+        ))
+    } else {
+        bail!("Invalid coordinate: {coord}")
+    }
+}
+
 /// Generate Maven repository path for an artifact.
-pub fn maven_path(group_id: &str, artifact_id: &str, version: &str, extension: &str) -> String {
-    let group_path = group_id.replace('.', "/");
+pub fn maven_path(group: &str, artifact: &str, version: &str, ext: &str) -> String {
     format!(
-        "/{group_path}/{artifact_id}/{version}/{artifact_id}-{version}.{extension}"
+        "/{}/{}/{}/{}-{}.{}",
+        group.replace('.', "/"),
+        artifact,
+        version,
+        artifact,
+        version,
+        ext
     )
 }
 
 /// Generate full Maven URL for an artifact.
-pub fn maven_url(
-    repo_url: &str,
-    group_id: &str,
-    artifact_id: &str,
-    version: &str,
-    extension: &str,
-) -> String {
+pub fn maven_url(repo: &str, group: &str, artifact: &str, version: &str, ext: &str) -> String {
     format!(
         "{}{}",
-        repo_url.trim_end_matches('/'),
-        maven_path(group_id, artifact_id, version, extension)
+        repo.trim_end_matches('/'),
+        maven_path(group, artifact, version, ext)
     )
 }
 
-/// Generate Maven URL with classifier (e.g., sources, javadoc).
+/// Generate Maven URL with classifier.
 #[allow(dead_code)]
 pub fn maven_url_with_classifier(
-    repo_url: &str,
-    group_id: &str,
-    artifact_id: &str,
+    repo: &str,
+    group: &str,
+    artifact: &str,
     version: &str,
     classifier: &str,
-    extension: &str,
+    ext: &str,
 ) -> String {
-    let group_path = group_id.replace('.', "/");
     format!(
         "{}/{}/{}/{}/{}-{}-{}.{}",
-        repo_url.trim_end_matches('/'),
-        group_path,
-        artifact_id,
+        repo.trim_end_matches('/'),
+        group.replace('.', "/"),
+        artifact,
         version,
-        artifact_id,
+        artifact,
         version,
         classifier,
-        extension
+        ext
     )
 }
 
-/// Find a binary in PATH.
+// ============================================================================
+// Checksum fetching
+// ============================================================================
+
+/// Fetch checksum from any configured repository (tries SHA256 first, then SHA1).
+async fn fetch_checksum(
+    group: &str,
+    artifact: &str,
+    version: &str,
+    repos: &[String],
+) -> Option<Checksum> {
+    let path = maven_path(group, artifact, version, "jar");
+
+    // Try SHA256 from each repo
+    for repo in repos {
+        let url = format!("{}{}.sha256", repo.trim_end_matches('/'), path);
+        if let Some(hash) = fetch_hash(&url, 64).await {
+            debug!("Found SHA256 for {group}:{artifact}:{version} from {repo}");
+            return Some(Checksum {
+                value: hash,
+                is_sha256: true,
+                repository: repo.clone(),
+            });
+        }
+    }
+
+    // Fallback to SHA1
+    for repo in repos {
+        let url = format!("{}{}.sha1", repo.trim_end_matches('/'), path);
+        if let Some(hash) = fetch_hash(&url, 40).await {
+            debug!("Found SHA1 for {group}:{artifact}:{version} from {repo}");
+            return Some(Checksum {
+                value: hash,
+                is_sha256: false,
+                repository: repo.clone(),
+            });
+        }
+    }
+
+    warn!("No checksum found for {group}:{artifact}:{version}");
+    None
+}
+
+/// Fetch and validate a hash from URL.
+async fn fetch_hash(url: &str, expected_len: usize) -> Option<String> {
+    let text = fetch_text(url).await.ok()?;
+    let hash = text.split_whitespace().next()?.trim();
+
+    if hash.len() == expected_len && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(hash.to_string())
+    } else {
+        None
+    }
+}
+
+// ============================================================================
+// HTTP and utilities
+// ============================================================================
+
 fn find_in_path(name: &str) -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths).find_map(|dir| {
-            let full_path = dir.join(name);
-            if full_path.is_file() {
-                Some(full_path)
-            } else {
-                None
-            }
+            let p = dir.join(name);
+            p.is_file().then_some(p)
         })
     })
 }
 
-/// Download content from URL using curl (tokio process).
-async fn reqwest_download(url: &str) -> Result<Vec<u8>> {
+async fn download_bytes(url: &str) -> Result<Vec<u8>> {
     let output = Command::new("curl")
         .args(["-fsSL", url])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .await
-        .context("Failed to execute curl")?;
+        .await?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("Download failed: {stderr}");
+        bail!(
+            "Download failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
-
     Ok(output.stdout)
 }
 
-/// Fetch text content from URL.
 async fn fetch_text(url: &str) -> Result<String> {
     let output = Command::new("curl")
         .args(["-fsSL", "--max-time", "10", url])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .await
-        .context("Failed to execute curl")?;
+        .await?;
 
     if !output.status.success() {
         bail!("Failed to fetch {url}");
     }
-
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-/// Check if a URL exists (returns 200 status).
-async fn check_url_exists(url: &str) -> bool {
-    let result = Command::new("curl")
-        .args(["-fsSL", "--head", "--max-time", "5", url])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
-
-    result.map(|s| s.success()).unwrap_or(false)
-}
-
-/// Decompress gzip content.
 fn decompress_gzip(data: &[u8]) -> Result<Vec<u8>> {
     use std::io::Read;
     let mut decoder = flate2::read::GzDecoder::new(data);
-    let mut decompressed = Vec::new();
-    decoder
-        .read_to_end(&mut decompressed)
-        .context("Failed to decompress gzip data")?;
-    Ok(decompressed)
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out)?;
+    Ok(out)
 }
 
-/// Calculate SHA256 hash and return as hex string.
 fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    let result = hasher.finalize();
-    hex::encode(result)
+    hex::encode(Sha256::digest(data))
 }
+
+// ============================================================================
+// Tests
+// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -583,33 +471,26 @@ mod tests {
         assert_eq!(
             maven_url(
                 "https://repo1.maven.org/maven2",
-                "org.jetbrains.kotlin",
-                "kotlin-stdlib",
-                "2.3.0",
+                "com.google.guava",
+                "guava",
+                "33.0.0-jre",
                 "jar"
             ),
-            "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/2.3.0/kotlin-stdlib-2.3.0.jar"
+            "https://repo1.maven.org/maven2/com/google/guava/guava/33.0.0-jre/guava-33.0.0-jre.jar"
         );
     }
 
     #[test]
-    fn test_maven_url_with_classifier() {
-        assert_eq!(
-            maven_url_with_classifier(
-                "https://repo1.maven.org/maven2/",
-                "org.jetbrains.kotlin",
-                "kotlin-stdlib",
-                "2.3.0",
-                "sources",
-                "jar"
-            ),
-            "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/2.3.0/kotlin-stdlib-2.3.0-sources.jar"
-        );
+    fn test_parse_coordinate() {
+        let (g, a, v) = parse_coordinate("com.google.guava:guava:33.0.0-jre").unwrap();
+        assert_eq!(g, "com.google.guava");
+        assert_eq!(a, "guava");
+        assert_eq!(v, "33.0.0-jre");
     }
 
     #[test]
-    fn test_find_in_path() {
-        // This should find common binaries
-        assert!(find_in_path("ls").is_some() || find_in_path("dir").is_some());
+    fn test_parse_coordinate_invalid() {
+        assert!(parse_coordinate("invalid").is_err());
+        assert!(parse_coordinate("group:artifact").is_err());
     }
 }

@@ -208,20 +208,22 @@ fn verify_command(lockfile_path: &Path) -> Result<()> {
 
         // Validate checksum format
         if let Some(sha256) = &artifact.sha256
-            && (sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit())) {
-                errors.push(format!(
-                    "{} has invalid SHA256 format: {}",
-                    artifact.coordinate, sha256
-                ));
-            }
+            && (sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()))
+        {
+            errors.push(format!(
+                "{} has invalid SHA256 format: {}",
+                artifact.coordinate, sha256
+            ));
+        }
 
         if let Some(sha1) = &artifact.sha1
-            && (sha1.len() != 40 || !sha1.chars().all(|c| c.is_ascii_hexdigit())) {
-                errors.push(format!(
-                    "{} has invalid SHA1 format: {}",
-                    artifact.coordinate, sha1
-                ));
-            }
+            && (sha1.len() != 40 || !sha1.chars().all(|c| c.is_ascii_hexdigit()))
+        {
+            errors.push(format!(
+                "{} has invalid SHA1 format: {}",
+                artifact.coordinate, sha1
+            ));
+        }
     }
 
     // Report warnings
